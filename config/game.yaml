@@ -1,7 +1,7 @@
 # B：对弈主控与算法配置
 engine:
-  time_limit: 2.0        # 每次决策时间上限（秒）
-  max_depth: 6           # 迭代加深最大深度
+  time_limit: 3.0        # 每次决策时间上限（秒）
+  max_depth: 8           # 迭代加深最大深度
 
 controller:
   observation_timeout: 5.0   # 等待稳定观测的期限（秒）

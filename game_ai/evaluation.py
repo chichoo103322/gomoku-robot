@@ -1,9 +1,8 @@
-"""棋型评估：基于连子数与两端开闭的启发式打分。
+"""棋型评估：基于连子与两端开闭的启发式打分。
 
-对每个方向的每条线段统计连续同色棋子长度与两端空位数量，映射为分数。
-分值高低反映棋型强弱：成五 > 活四 > 冲四 > 活三 > 眠三 > 活二 > 眠二。
-
-注：当前为第一版，仅识别“连续”棋型；跳四（如 X.XXX）等可后续增强。
+对每个方向的每条线段统计连续同色棋子长度与两端空位数量，并识别跳连子
+（单空位连接两侧连子，如 XX_XX、X_XX），映射为棋型分值：
+成五 > 活四 > 冲四 > 活三 > 眠三 > 活二 > 眠二。
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ TWO = 100
 
 
 def _score_run(length: int, open_ends: int) -> int:
-    """open_ends 为该连子两端空位的个数（0/1/2）。"""
+    """连续连子打分。open_ends 为两端空位个数（0/1/2）。"""
     if length >= 5:
         return FIVE
     if length == 4:
@@ -33,6 +32,17 @@ def _score_run(length: int, open_ends: int) -> int:
         return LIVE_TWO if open_ends == 2 else TWO if open_ends == 1 else 0
     if length == 1:
         return 10 if open_ends == 2 else 1 if open_ends == 1 else 0
+    return 0
+
+
+def _score_jump(combined: int, open_ends: int) -> int:
+    """跳连子打分。combined 为单空位两侧连子总数，落于该空位后成 combined+1 连。"""
+    if combined >= 4:
+        return FIVE
+    if combined == 3:
+        return LIVE_THREE if open_ends == 2 else THREE if open_ends == 1 else 0
+    if combined == 2:
+        return LIVE_TWO if open_ends == 2 else TWO if open_ends == 1 else 0
     return 0
 
 
@@ -54,22 +64,42 @@ _LINES = _build_lines()
 
 
 def _score_line(board, idxs, player: int) -> int:
-    score = 0
     n = len(idxs)
+    line = [board[r][c] for r, c in idxs]
+    score = 0
+
+    # 连续连子
     i = 0
     while i < n:
-        r, c = idxs[i]
-        if board[r][c] == player:
+        if line[i] == player:
             j = i
-            while j < n and board[idxs[j][0]][idxs[j][1]] == player:
+            while j < n and line[j] == player:
                 j += 1
             length = j - i
-            left_empty = i > 0 and board[idxs[i - 1][0]][idxs[i - 1][1]] == EMPTY
-            right_empty = j < n and board[idxs[j][0]][idxs[j][1]] == EMPTY
+            left_empty = i > 0 and line[i - 1] == EMPTY
+            right_empty = j < n and line[j] == EMPTY
             score += _score_run(length, int(left_empty) + int(right_empty))
             i = j
         else:
             i += 1
+
+    # 跳连子：单空位两侧都是己方棋子
+    for g in range(1, n - 1):
+        if line[g] == EMPTY and line[g - 1] == player and line[g + 1] == player:
+            a = g - 2
+            while a >= 0 and line[a] == player:
+                a -= 1
+            left_len = (g - 1) - a
+            left_open = a >= 0 and line[a] == EMPTY
+
+            b = g + 2
+            while b < n and line[b] == player:
+                b += 1
+            right_len = b - (g + 1)
+            right_open = b < n and line[b] == EMPTY
+
+            score += _score_jump(left_len + right_len, int(left_open) + int(right_open))
+
     return score
 
 

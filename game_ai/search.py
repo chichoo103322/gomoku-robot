@@ -14,6 +14,8 @@ from .rules import apply_move, in_bounds, is_full, winner, winner_at
 INF = 10 ** 9
 WIN_SCORE = 10 ** 8  # 实际取胜的分数，介于评价分与 INF 之间
 
+_DIRS = ((1, 0), (0, 1), (1, 1), (1, -1))
+
 
 def _candidate_moves(board):
     """候选点：空棋盘取中心；否则取已有棋子周围距离<=2的空位。"""
@@ -39,6 +41,32 @@ def _find_immediate(board, player):
         if winner_at(b2, mv.row, mv.col) == player:
             return mv
     return None
+
+
+def _order_key(board, mv: Move, player: int) -> int:
+    """候选落点的快速评分：连子越长、跳连子越多，越值得先试；略偏好中心。"""
+    s = 0
+    for dr, dc in _DIRS:
+        cnt = 1  # 含落子本身
+        jump = 0
+        for sign in (1, -1):
+            rr, cc = mv.row + dr * sign, mv.col + dc * sign
+            k = 0
+            while in_bounds(rr, cc) and board[rr][cc] == player:
+                k += 1
+                rr += dr * sign
+                cc += dc * sign
+            cnt += k
+            # 紧邻连子后若隔一个空位还有连子，计入跳连子
+            if in_bounds(rr, cc) and board[rr][cc] == EMPTY:
+                rr2, cc2 = rr + dr * sign, cc + dc * sign
+                while in_bounds(rr2, cc2) and board[rr2][cc2] == player:
+                    jump += 1
+                    rr2 += dr * sign
+                    cc2 += dc * sign
+        s += cnt * 100 + jump * 40
+    s -= abs(mv.row - 7) + abs(mv.col - 7)
+    return s
 
 
 class Engine:
@@ -118,7 +146,7 @@ class Engine:
         return value if value != -INF else evaluate(board, player)
 
     def _ordered(self, board, player):
-        """启发式排序：能直接取胜的点优先，其余按离中心距离。"""
+        """启发式排序：能直接取胜的点优先，其余按威胁大小。"""
         moves = _candidate_moves(board)
         winners, rest = [], []
         for mv in moves:
@@ -127,7 +155,7 @@ class Engine:
                 winners.append(mv)
             else:
                 rest.append(mv)
-        rest.sort(key=lambda mv: abs(mv.row - 7) + abs(mv.col - 7))
+        rest.sort(key=lambda mv: -_order_key(board, mv, player))
         return winners + rest
 
 

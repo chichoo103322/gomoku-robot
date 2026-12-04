@@ -100,6 +100,18 @@ def test_evaluate_symmetric_opponents():
     assert evaluate(b, BLACK) == -evaluate(b, WHITE)
 
 
+def test_evaluate_detects_jump_four():
+    # X X _ X X：跳冲四，评估应识别为极高分（落空位成五）
+    b = make_board(black=[(7, 3), (7, 4), (7, 6), (7, 7)])
+    assert evaluate(b, BLACK) >= 100_000
+
+
+def test_evaluate_detects_jump_three():
+    # X X _ X：跳活三
+    b = make_board(black=[(7, 4), (7, 5), (7, 7)])
+    assert evaluate(b, BLACK) >= 1_000
+
+
 # ---- 搜索 ----
 
 def test_choose_move_takes_immediate_win():
@@ -114,6 +126,14 @@ def test_choose_move_blocks_opponent_win():
     b = make_board(white=[(7, 3), (7, 4), (7, 5), (7, 6)])
     mv = choose_move(b, BLACK)
     assert mv in (Move(7, 2), Move(7, 7))
+
+
+def test_choose_move_finds_jump_four_win():
+    # X X _ X X：黑应下在空位 (7,5) 成五
+    b = make_board(black=[(7, 3), (7, 4), (7, 6), (7, 7)])
+    mv = choose_move(b, BLACK)
+    assert mv == Move(7, 5)
+    assert winner(apply_move(b, mv, BLACK)) == BLACK
 
 
 def test_choose_move_empty_board_center():
