@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-from common.models import BLACK, EMPTY, Move
+from common.models import BLACK, EMPTY, Move, WHITE
 from controller.exception_handler import (
     IllegalMoveError,
     InconsistentBoardError,
     RobotError,
+    RobotTimeoutError,
 )
 from controller.game_controller import GameConfig, GameController
 from controller.state_machine import State, StateMachine
-from game_ai.rules import apply_move
+from game_ai.rules import apply_move, empty_board
 from game_ai.search import Engine
 from simulation.mock_robot import MockRobot
 from simulation.mock_vision import MockVision
@@ -98,3 +99,57 @@ def test_robot_failure_raises():
     ctrl.turn = ctrl.robot_color
     with pytest.raises(RobotError):
         ctrl.robot_turn()
+
+
+# ---- 开局校验 ----
+
+def test_initialize_rejects_nonempty_board():
+    vision = MockVision()
+    vision.board = apply_move(empty_board(), Move(7, 7), BLACK)  # 实物棋盘预放一颗
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=WHITE)  # 机器人先手
+    ctrl = GameController(vision, robot, engine, cfg)
+    with pytest.raises(InconsistentBoardError):
+        ctrl.initialize()
+
+
+# ---- 恢复核对 ----
+
+def test_resume_reconciles_timeout_that_actually_placed():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE, mode="TIMEOUT")
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    ctrl.turn = ctrl.robot_color
+    with pytest.raises(RobotTimeoutError):
+        ctrl.robot_turn()
+    assert ctrl.pending_move is not None
+    pending = ctrl.pending_move
+    # 模拟机械臂其实已把棋子放下（尽管接口报超时）
+    vision.board = apply_move(vision.board, pending, robot.color)
+    ctrl._resume()
+    assert ctrl.pending_move is None
+    assert ctrl.board[pending.row][pending.col] == robot.color
+    assert ctrl.turn == ctrl.human_color  # 已换手给真人，不再连下两手
+
+
+def test_resume_stays_paused_when_timeout_unresolved():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE, mode="TIMEOUT")
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    ctrl.turn = ctrl.robot_color
+    with pytest.raises(RobotTimeoutError):
+        ctrl.robot_turn()
+    pending = ctrl.pending_move
+    # 物理棋盘没变化、状态仍是 UNKNOWN：保持暂停，不重发取放
+    with pytest.raises(InconsistentBoardError):
+        ctrl._resume()
+    assert ctrl.pending_move is not None  # 仍未确认
+    assert ctrl.turn == ctrl.robot_color   # 未换手
+    assert ctrl.board[pending.row][pending.col] == EMPTY

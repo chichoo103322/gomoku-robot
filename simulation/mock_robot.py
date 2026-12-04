@@ -2,6 +2,7 @@
 
 注意：这是 B 为无硬件联调维护的替身，会把落子同步到 MockVision 的物理棋盘
 以驱动视觉复检闭环；区别于 C 的 robot/mock_robot.py（标定测试用，不维护棋盘）。
+行为对齐 C 的 mock_robot：超时后进入 UNKNOWN，拒绝后续取放请求。
 """
 
 from __future__ import annotations
@@ -15,14 +16,20 @@ class MockRobot:
         self.vision = vision      # 共享物理棋盘（模拟“相机看到机械臂落子”）
         self.color = color        # 机器人执子颜色
         self.mode = mode          # "OK" / "FAILED" / "TIMEOUT" / "NOT_READY"
+        self._status = RobotStatus.READY
 
     def get_status(self) -> RobotStatus:
-        return RobotStatus.NOT_READY if self.mode == "NOT_READY" else RobotStatus.READY
+        if self.mode == "NOT_READY":
+            return RobotStatus.NOT_READY
+        return self._status
 
     def place(self, move) -> ExecutionResult:
+        if self._status is RobotStatus.UNKNOWN:
+            return ExecutionResult(False, "NOT_READY", "上次执行结果未知，需确认状态后恢复")
         if self.mode == "NOT_READY":
             return ExecutionResult(False, "NOT_READY", "模拟机器人未就绪")
         if self.mode == "TIMEOUT":
+            self._status = RobotStatus.UNKNOWN
             return ExecutionResult(False, "TIMEOUT", "模拟执行超时")
         if self.mode == "FAILED":
             return ExecutionResult(False, "FAILED", "模拟执行失败")

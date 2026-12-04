@@ -2,9 +2,10 @@
 
 职责（B）：
 - 维护逻辑棋局 board 与当前回合 turn；
+- 开局先确认实物棋盘稳定且为空，再进入对弈流程；
 - 真人落子：合法性校验 + 视觉复检（只接受单个合法新增棋子）；
 - 机器人落子：choose_move 决策 -> place 执行 -> 视觉复检；
-- 胜负/和棋判定；异常时进入暂停，可人工确认后恢复。
+- 胜负/和棋判定；异常进入暂停，恢复时核对上一手是否实际完成，再决定换手或继续暂停。
 
 依赖 common.interfaces 中的 Vision / GameEngine / Robot 协议（鸭子类型）。
 """
@@ -92,12 +93,22 @@ class GameController:
         self.result = None
         self.last_move = None
         self.history = []
+        # 机器人已请求但结果未确认的落点（用于超时/执行失败后的恢复核对）
+        self.pending_move = None
 
     # ---- 生命周期 ----
     def initialize(self):
         status = _status_value(self.robot.get_status())
         if status in ("NOT_READY", "ERROR", "FAULT", "DISCONNECTED", "UNKNOWN"):
             raise RobotNotReadyError(f"机器人未就绪: {status}")
+
+        obs = self.vision.observe()
+        if obs.board is None or not obs.stable:
+            raise VisionError("开局无法获得稳定棋盘观测: " + obs.reason)
+        if any(cell != EMPTY for row in obs.board for cell in row):
+            raise InconsistentBoardError("开局实物棋盘非空，请清空棋盘后再开始")
+
+        self.board = [row[:] for row in obs.board]
         self.turn = BLACK
         self.sm.set(State.WAIT_HUMAN if self.human_color == BLACK else State.THINK)
         self._ui("系统就绪。真人执" + ("黑" if self.human_color == BLACK else "白") + "棋。")
@@ -140,8 +151,9 @@ class GameController:
             raise IllegalMoveError(f"引擎返回非法落子: {move}")
 
         self.sm.set(State.EXECUTE)
+        self.pending_move = move
         result = self.robot.place(move)
-        from_execution_result(result)  # 失败抛 RobotError 子类
+        from_execution_result(result)  # 失败抛 RobotError 子类（此时 pending_move 保留）
 
         self.sm.set(State.VERIFY_ROBOT)
         obs = self.vision.observe()
@@ -154,6 +166,7 @@ class GameController:
         self.board = expected
         self.last_move = move
         self.history.append(move)
+        self.pending_move = None
         self._ui(f"机器人落子 {move.row},{move.col}")
         return move
 
@@ -172,44 +185,86 @@ class GameController:
     def run(self, interactive: bool = True):
         self.initialize()
         while True:
+            end = self.check_end()
+            if end is not None:
+                self._finish(end)
+                return self.result
+
             try:
                 if self.turn == self.human_color:
-                    move = self.get_human_move()
-                    self.apply_human_move(move)
+                    self.apply_human_move(self.get_human_move())
                 else:
                     self.robot_turn()
             except GomokuError as exc:
-                self.sm.set(State.PAUSED)
-                self._ui("流程暂停: " + str(exc))
+                self._pause(exc)
                 if not interactive or not self._ask_resume(exc):
                     self.sm.set(State.ERROR)
                     raise
-                self._resume()
+                self._resume_loop(interactive)
                 continue
-
-            self.sm.set(State.CHECK_END)
-            end = self.check_end()
-            if end is not None:
-                self.result = end
-                self.sm.set(State.FINISHED)
-                self._ui("对弈结束: " + end)
-                return self.result
 
             self.turn = -self.turn
             self.sm.set(State.WAIT_HUMAN if self.turn == self.human_color else State.THINK)
 
     # ---- 暂停与恢复 ----
+    def _pause(self, exc):
+        self.sm.set(State.PAUSED)
+        self._ui("流程暂停: " + str(exc))
+
+    def _finish(self, result):
+        self.result = result
+        self.sm.set(State.FINISHED)
+        self._ui("对弈结束: " + result)
+
     def _ask_resume(self, exc) -> bool:
         if self.ui is not None and hasattr(self.ui, "ask_resume"):
             return self.ui.ask_resume(str(exc))
         return False
 
+    def _resume_loop(self, interactive: bool):
+        """反复尝试恢复，直到确认可继续；恢复失败则继续询问人工。"""
+        while True:
+            try:
+                self._resume()
+                return
+            except GomokuError as exc:
+                self._ui("恢复失败，仍需人工确认: " + str(exc))
+                if not interactive or not self._ask_resume(exc):
+                    self.sm.set(State.ERROR)
+                    raise
+
     def _resume(self):
         obs = self.vision.observe()
         if obs.board is None or not obs.stable:
             raise VisionError("恢复时无法获得稳定观测")
-        self.board = [row[:] for row in obs.board]
-        self._ui("已恢复，重新同步棋局")
+        if self.pending_move is not None:
+            self._reconcile_pending(obs)
+        else:
+            self.board = [row[:] for row in obs.board]
+            self._ui("已恢复，重新同步棋局")
+
+    def _reconcile_pending(self, obs):
+        """核对上一手机器人落子是否实际完成。
+
+        - 若稳定观测确认只有 pending 那颗棋子新增 -> 记入历史、换手；
+        - 否则保持暂停，绝不重发取放请求。
+        """
+        diff = _board_diff(self.board, obs.board)
+        mv = self.pending_move
+        if len(diff) == 1:
+            r, c, oldv, newv = diff[0]
+            if (r, c) == (mv.row, mv.col) and oldv == EMPTY and newv == self.robot_color:
+                self.board = [row[:] for row in obs.board]
+                self.last_move = mv
+                self.history.append(mv)
+                self.pending_move = None
+                self.turn = -self.turn
+                self._ui(f"恢复：确认机器人上一手已落子 {mv.row},{mv.col}")
+                return
+        status = _status_value(self.robot.get_status())
+        raise InconsistentBoardError(
+            f"上一手({mv.row},{mv.col})是否完成无法确认（机器人状态 {status}，观测变化 {diff}），保持暂停"
+        )
 
     def _ui(self, msg: str):
         if self.ui is not None and hasattr(self.ui, "message"):
