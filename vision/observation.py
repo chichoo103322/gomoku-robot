@@ -51,8 +51,25 @@ class VisionSystem:
         self._consistent = 0
         self._prev_gray = None
 
+    def _invalidate(self, clear_reference: bool = False) -> None:
+        """中断连续有效帧计数(断线/定位失败/遮挡/运动等)。
+
+        中断前的计数不能带到中断后——否则重连/恢复后的第一帧可能
+        误报 stable。clear_reference=True(相机断线)时连同帧间运动
+        检测的参考图一起清空,重连后第一帧不做运动判断。
+        """
+        self._consistent = 0
+        if clear_reference:
+            self._prev_gray = None
+
     def observe(self, frame=None) -> Observation:
-        """采集一帧并输出观测。frame 为 None 时从相机取图。"""
+        """采集一帧并输出观测。frame 为 None 时从相机取图。
+
+        相机模式下,stable 只统计"无遮挡、画面静止、定位成功且棋局
+        内容一致"的连续有效帧;任何中断(断线/定位失败/质量差/遮挡/
+        运动)都会清零计数,恢复后从头再数;有效棋局变化时也从当前
+        帧重新计数。单张静态图模式不受计数影响。
+        """
         frame_id = self._frame_id
         self._frame_id += 1
 
@@ -62,6 +79,7 @@ class VisionSystem:
                 return Observation(None, None, False, frame_id, "no frame source")
             ok, frame = self.camera.read()
             if not ok or frame is None:
+                self._invalidate(clear_reference=True)  # 断线:计数+运动参考图
                 return Observation(None, None, False, frame_id, "camera disconnected")
         if self._undistorter is not None:
             frame = self._undistorter.apply(frame)
@@ -78,10 +96,12 @@ class VisionSystem:
         try:
             corners, quality = detect_board_corners(frame, self.cfg)
         except BoardNotFoundError as e:
+            self._invalidate()
             return Observation(None, None, False, frame_id, f"board not found: {e}")
 
         max_dev = float(self.cfg["board"]["max_border_deviation_px"])
         if quality > max_dev:
+            self._invalidate()
             return Observation(
                 None, None, False, frame_id,
                 f"board detection quality low ({quality:.1f}px > {max_dev:.1f}px)",
@@ -92,6 +112,7 @@ class VisionSystem:
             self.cfg["occlusion"]["skin_ratio_threshold"]
         )
         if occluded:
+            self._invalidate()
             return Observation(None, None, False, frame_id, "hand occlusion detected")
 
         # ---- 5. 网格与棋子分类 ----
@@ -104,15 +125,17 @@ class VisionSystem:
         stable = True
         reason = "ok"
         if self._camera_mode:
-            if board == self._last_board:
-                self._consistent += 1
-            else:
-                self._consistent = 1
-                self._last_board = board
             if motion:
+                self._invalidate()  # 画面在动:本帧不算有效帧,计数清零
                 stable, reason = False, "unstable (motion)"
-            elif self._consistent < int(self.cfg["stability"]["min_consistent_frames"]):
-                stable, reason = False, "unstable (board changing)"
+            else:
+                if board == self._last_board:
+                    self._consistent += 1
+                else:
+                    self._consistent = 1  # 棋局变化,从当前帧重新计数
+                    self._last_board = board
+                if self._consistent < int(self.cfg["stability"]["min_consistent_frames"]):
+                    stable, reason = False, "unstable (board changing)"
         elif motion:
             stable, reason = False, "unstable (motion)"
 
