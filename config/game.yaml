@@ -1,0 +1,11 @@
+# B：对弈主控与算法配置
+engine:
+  time_limit: 2.0        # 每次决策时间上限（秒）
+  max_depth: 6           # 迭代加深最大深度
+
+game:
+  human_color: "black"   # 真人执黑还是执白：black / white
+  board_size: 15
+
+ui:
+  show_coordinates: true
