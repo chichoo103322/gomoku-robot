@@ -1,0 +1,9 @@
+.venv/
+.python-runtime/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.DS_Store
+config/robot.local.yaml
+artifacts/
