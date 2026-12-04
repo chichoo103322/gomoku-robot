@@ -2,16 +2,17 @@
 
 职责（B）：
 - 维护逻辑棋局 board 与当前回合 turn；
-- 开局先确认实物棋盘稳定且为空，再进入对弈流程；
-- 真人落子：合法性校验 + 视觉复检（只接受单个合法新增棋子）；
-- 机器人落子：choose_move 决策 -> place 执行 -> 视觉复检；
-- 胜负/和棋判定；异常进入暂停，恢复时核对上一手是否实际完成，再决定换手或继续暂停。
+- 开局先等待稳定空盘观测，再进入对弈流程；
+- 真人落子：在期限内反复取帧，确认只有一颗符合回合/落点的棋子新增；
+- 机器人落子：choose_move 决策 -> place 执行 -> 在期限内反复取帧复检预期棋局；
+- 胜负/和棋判定；异常进入暂停，恢复时核对待确认的真人/机器人落子。
 
 依赖 common.interfaces 中的 Vision / GameEngine / Robot 协议（鸭子类型）。
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,8 @@ class GameConfig:
     human_color: int = BLACK
     engine_time_limit: float = 2.0
     engine_max_depth: int = 6
+    observation_timeout: float = 5.0   # 获取稳定观测的期限（秒）
+    retry_interval: float = 0.1        # 观测重试间隔（秒）
 
 
 def load_config(path=None) -> GameConfig:
@@ -48,9 +51,12 @@ def load_config(path=None) -> GameConfig:
             raise ImportError("读取配置需要 PyYAML，请先 pip install pyyaml") from e
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         engine = data.get("engine") or {}
+        controller = data.get("controller") or {}
         game = data.get("game") or {}
         cfg.engine_time_limit = float(engine.get("time_limit", cfg.engine_time_limit))
         cfg.engine_max_depth = int(engine.get("max_depth", cfg.engine_max_depth))
+        cfg.observation_timeout = float(controller.get("observation_timeout", cfg.observation_timeout))
+        cfg.retry_interval = float(controller.get("retry_interval", cfg.retry_interval))
         hc = str(game.get("human_color", "black")).lower()
         cfg.human_color = WHITE if hc in ("white", "-1", "w") else BLACK
     return cfg
@@ -93,8 +99,38 @@ class GameController:
         self.result = None
         self.last_move = None
         self.history = []
-        # 机器人已请求但结果未确认的落点（用于超时/执行失败后的恢复核对）
+        # 已请求但结果未确认的落点及其执子方（用于恢复核对）
         self.pending_move = None
+        self.pending_player = None
+
+    # ---- 观测辅助 ----
+    def _deadline(self):
+        return time.monotonic() + self.config.observation_timeout
+
+    def _timed_out(self, deadline) -> bool:
+        return time.monotonic() >= deadline
+
+    def _sleep_retry(self):
+        time.sleep(self.config.retry_interval)
+
+    def _observe_stable(self, purpose, deadline):
+        """在期限内反复取帧，直到获得稳定且非空的观测；超时抛 VisionError。"""
+        while True:
+            obs = self.vision.observe()
+            if obs.board is not None and obs.stable:
+                return obs
+            if self._timed_out(deadline):
+                raise VisionError(f"{purpose}：期限内未获得稳定观测（{obs.reason or '观测不稳定'}）")
+            self._sleep_retry()
+
+    def _accept_move(self, obs, move, label):
+        """把已确认的落子写入逻辑棋局、历史与最近一手，并清除待确认状态。"""
+        self.board = [row[:] for row in obs.board]
+        self.last_move = move
+        self.history.append(move)
+        self.pending_move = None
+        self.pending_player = None
+        self._ui(f"{label} {move.row},{move.col}")
 
     # ---- 生命周期 ----
     def initialize(self):
@@ -102,9 +138,7 @@ class GameController:
         if status in ("NOT_READY", "ERROR", "FAULT", "DISCONNECTED", "UNKNOWN"):
             raise RobotNotReadyError(f"机器人未就绪: {status}")
 
-        obs = self.vision.observe()
-        if obs.board is None or not obs.stable:
-            raise VisionError("开局无法获得稳定棋盘观测: " + obs.reason)
+        obs = self._observe_stable("开局", self._deadline())
         if any(cell != EMPTY for row in obs.board for cell in row):
             raise InconsistentBoardError("开局实物棋盘非空，请清空棋盘后再开始")
 
@@ -125,21 +159,30 @@ class GameController:
         if not is_empty(self.board, move.row, move.col):
             raise IllegalMoveError(f"落子非法（已占用或越界）: {move}")
         self.sm.set(State.VERIFY_HUMAN)
-        obs = self.vision.observe()
-        if obs.board is None:
-            raise VisionError("无有效棋盘观测: " + obs.reason)
-        if not obs.stable:
-            raise VisionError("画面不稳定或存在遮挡: " + obs.reason)
-        diff = _board_diff(self.board, obs.board)
-        if len(diff) == 1:
-            r, c, oldv, newv = diff[0]
-            if (r, c) == (move.row, move.col) and oldv == EMPTY and newv == self.human_color:
-                self.board = [row[:] for row in obs.board]
-                self.last_move = move
-                self.history.append(move)
-                self._ui(f"真人落子 {move.row},{move.col}")
-                return
-        raise InconsistentBoardError(f"观测变化与输入不符: {diff}")
+        self.pending_move = move
+        self.pending_player = self.human_color
+        deadline = self._deadline()
+        while True:
+            obs = self.vision.observe()
+            if obs.board is None or not obs.stable:
+                if self._timed_out(deadline):
+                    raise VisionError(f"真人落子复检：期限内未获得稳定观测（{obs.reason or '观测不稳定'}）")
+                self._sleep_retry()
+                continue
+            diff = _board_diff(self.board, obs.board)
+            if len(diff) == 1:
+                r, c, oldv, newv = diff[0]
+                if (r, c) == (move.row, move.col) and oldv == EMPTY and newv == self.human_color:
+                    self._accept_move(obs, move, "真人落子")
+                    return
+                raise InconsistentBoardError(f"真人落子观测变化与输入不符: {diff}")
+            if len(diff) == 0:
+                # 仍是落子前棋局：继续等待
+                if self._timed_out(deadline):
+                    raise VisionError("真人落子复检：期限内未观测到落子")
+                self._sleep_retry()
+                continue
+            raise InconsistentBoardError(f"真人落子观测到多处变化: {diff}")
 
     # ---- 机器人回合 ----
     def robot_turn(self) -> Move:
@@ -152,23 +195,30 @@ class GameController:
 
         self.sm.set(State.EXECUTE)
         self.pending_move = move
+        self.pending_player = self.robot_color
         result = self.robot.place(move)
-        from_execution_result(result)  # 失败抛 RobotError 子类（此时 pending_move 保留）
+        from_execution_result(result)  # 失败抛 RobotError 子类（pending 保留）
 
         self.sm.set(State.VERIFY_ROBOT)
-        obs = self.vision.observe()
-        if obs.board is None or not obs.stable:
-            raise VisionError("落子后无法复检: " + obs.reason)
         expected = apply_move(self.board, move, self.robot_color)
-        if obs.board != expected:
+        deadline = self._deadline()
+        while True:
+            obs = self.vision.observe()
+            if obs.board is None or not obs.stable:
+                if self._timed_out(deadline):
+                    raise VisionError(f"机器人落子复检：期限内未获得稳定观测（{obs.reason or '观测不稳定'}）")
+                self._sleep_retry()
+                continue
+            if obs.board == expected:
+                self._accept_move(obs, move, "机器人落子")
+                return move
+            if obs.board == self.board:
+                # 仍是落子前棋局：继续等待
+                if self._timed_out(deadline):
+                    raise VisionError("机器人落子复检：期限内未观测到落子")
+                self._sleep_retry()
+                continue
             raise InconsistentBoardError(f"机器人落子复检不一致: {_board_diff(self.board, obs.board)}")
-
-        self.board = expected
-        self.last_move = move
-        self.history.append(move)
-        self.pending_move = None
-        self._ui(f"机器人落子 {move.row},{move.col}")
-        return move
 
     # ---- 胜负判定 ----
     def check_end(self):
@@ -234,9 +284,7 @@ class GameController:
                     raise
 
     def _resume(self):
-        obs = self.vision.observe()
-        if obs.board is None or not obs.stable:
-            raise VisionError("恢复时无法获得稳定观测")
+        obs = self._observe_stable("恢复", self._deadline())
         if self.pending_move is not None:
             self._reconcile_pending(obs)
         else:
@@ -244,27 +292,34 @@ class GameController:
             self._ui("已恢复，重新同步棋局")
 
     def _reconcile_pending(self, obs):
-        """核对上一手机器人落子是否实际完成。
+        """核对上一手（真人或机器人）是否实际完成。
 
-        - 若稳定观测确认只有 pending 那颗棋子新增 -> 记入历史、换手；
-        - 否则保持暂停，绝不重发取放请求。
+        - 若稳定观测确认只有 pending 那颗棋子新增 -> 记入历史并换手；
+        - 真人回合未变化 -> 保持真人回合，重新等待落子；
+        - 其余情况（落点/颜色不符、多格变化、机器人结果未知）-> 保持暂停。
         """
         diff = _board_diff(self.board, obs.board)
         mv = self.pending_move
+        player = self.pending_player
         if len(diff) == 1:
             r, c, oldv, newv = diff[0]
-            if (r, c) == (mv.row, mv.col) and oldv == EMPTY and newv == self.robot_color:
-                self.board = [row[:] for row in obs.board]
-                self.last_move = mv
-                self.history.append(mv)
-                self.pending_move = None
+            if (r, c) == (mv.row, mv.col) and oldv == EMPTY and newv == player:
+                self._accept_move(obs, mv, "恢复：确认落子")
                 self.turn = -self.turn
-                self._ui(f"恢复：确认机器人上一手已落子 {mv.row},{mv.col}")
                 return
-        status = _status_value(self.robot.get_status())
-        raise InconsistentBoardError(
-            f"上一手({mv.row},{mv.col})是否完成无法确认（机器人状态 {status}，观测变化 {diff}），保持暂停"
-        )
+            raise InconsistentBoardError(f"恢复：落点或颜色与待确认不符（{diff}），保持暂停")
+        if len(diff) == 0:
+            if player == self.human_color:
+                # 真人尚未落子：保持真人回合，重新等待
+                self.pending_move = None
+                self.pending_player = None
+                self._ui("恢复：未观测到真人落子，请重新落子")
+                return
+            status = _status_value(self.robot.get_status())
+            raise InconsistentBoardError(
+                f"恢复：上一手机器人落子({mv.row},{mv.col})未确认（机器人状态 {status}），保持暂停"
+            )
+        raise InconsistentBoardError(f"恢复：观测到多处变化（{diff}），保持暂停")
 
     def _ui(self, msg: str):
         if self.ui is not None and hasattr(self.ui, "message"):

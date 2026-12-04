@@ -10,6 +10,7 @@ from controller.exception_handler import (
     InconsistentBoardError,
     RobotError,
     RobotTimeoutError,
+    VisionError,
 )
 from controller.game_controller import GameConfig, GameController
 from controller.state_machine import State, StateMachine
@@ -153,3 +154,124 @@ def test_resume_stays_paused_when_timeout_unresolved():
     assert ctrl.pending_move is not None  # 仍未确认
     assert ctrl.turn == ctrl.robot_color   # 未换手
     assert ctrl.board[pending.row][pending.col] == EMPTY
+
+
+# ---- 等待稳定观测 ----
+
+def test_initialize_waits_for_stable_observation():
+    vision = MockVision()
+    vision.arm_unstable(2)  # 前两帧不稳定，第三帧才稳定
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()  # 不应抛异常
+    assert vision.frame_id >= 3
+
+
+def test_initialize_reports_timeout_when_occluded():
+    vision = MockVision(stable=False)  # 持续遮挡
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK, observation_timeout=0.05, retry_interval=0.01)
+    ctrl = GameController(vision, robot, engine, cfg)
+    with pytest.raises(VisionError):
+        ctrl.initialize()
+
+
+def test_robot_verify_retries_unstable_and_places_once():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE)
+    place_calls = []
+    orig_place = robot.place
+
+    def counting_place(move):
+        place_calls.append(move)
+        result = orig_place(move)
+        vision.arm_unstable(1)  # 落子后第一帧不稳定
+        return result
+
+    robot.place = counting_place
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    ctrl.turn = ctrl.robot_color
+    move = ctrl.robot_turn()  # 复检重试了不稳定帧后成功
+    assert move is not None
+    assert len(place_calls) == 1
+    assert ctrl.board[move.row][move.col] == ctrl.robot_color
+
+
+# ---- 恢复核对待确认真人落子 ----
+
+def test_resume_reconciles_human_move():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    move = Move(2, 5)
+    vision.simulate_human_move(move, BLACK)  # 真人已实际落子
+    ctrl.pending_move = move
+    ctrl.pending_player = ctrl.human_color
+    ctrl._resume()
+    assert ctrl.history == [move]
+    assert ctrl.last_move == move
+    assert ctrl.board[2][5] == BLACK
+    assert ctrl.turn == ctrl.robot_color
+    assert ctrl.pending_move is None
+
+
+def test_resume_human_move_unchanged_stays_human_turn():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    move = Move(2, 5)
+    ctrl.pending_move = move
+    ctrl.pending_player = ctrl.human_color
+    # 物理棋盘没变化（真人尚未落子）
+    ctrl._resume()  # 不抛异常
+    assert ctrl.history == []
+    assert ctrl.turn == ctrl.human_color  # 保持真人回合
+    assert ctrl.pending_move is None
+
+
+def test_resume_human_move_wrong_position_stays_paused():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    # 真人声称 (2,5)，但物理棋盘变化在 (2,6)
+    vision.simulate_human_move(Move(2, 6), BLACK)
+    ctrl.pending_move = Move(2, 5)
+    ctrl.pending_player = ctrl.human_color
+    with pytest.raises(InconsistentBoardError):
+        ctrl._resume()
+    # 逻辑棋局/历史/回合保持最后确认状态
+    assert ctrl.history == []
+    assert ctrl.turn == ctrl.human_color
+    assert ctrl.board[2][5] == EMPTY
+
+
+def test_resume_human_move_multiple_changes_stays_paused():
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE)
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    vision.simulate_human_move(Move(2, 5), BLACK)
+    vision.simulate_human_move(Move(2, 6), BLACK)
+    ctrl.pending_move = Move(2, 5)
+    ctrl.pending_player = ctrl.human_color
+    with pytest.raises(InconsistentBoardError):
+        ctrl._resume()
+    assert ctrl.history == []
+    assert ctrl.turn == ctrl.human_color
