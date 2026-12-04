@@ -17,11 +17,12 @@ python -m pip install -r requirements.txt
 ```sh
 source .venv/bin/activate
 python -m pytest -q
-python main.py 7 7
-python main.py 2 5 --outcome timeout
+python main.py                        # 对弈主程序（真人 vs 机器人，Mock 硬件）
+python main.py demo 7 7               # C 模块：单点标定与模拟取放演示
+python main.py demo 2 5 --outcome timeout
 ```
 
-中心点演示应输出 `(440.00, 247.00, 50.00) mm`。可用 `--outcome failed` 或 `--outcome timeout` 模拟失败，程序返回退出码 1。超时后模拟机器人进入 `UNKNOWN`，拒绝后续取放请求。
+中心点演示（`python main.py demo 7 7`）应输出 `(440.00, 247.00, 50.00) mm`。可用 `--outcome failed` 或 `--outcome timeout` 模拟失败，程序返回退出码 1。超时后模拟机器人进入 `UNKNOWN`，拒绝后续取放请求。
 
 ## 模块分工
 
