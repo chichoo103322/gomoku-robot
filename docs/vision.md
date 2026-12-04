@@ -52,7 +52,7 @@ python -m vision tests/fixtures/vision/midgame_board.png --config config/vision.
 python -m vision <图片> --save out.png     # 保存标注了交点与分类结果的图
 python -m vision --camera --config config/vision.yaml   # 实时相机模式
 
-# 全部测试(50 项)
+# 全部测试(54 项)
 python -m pytest tests/ -v
 
 # 重新生成测试样本(改棋盘设计图或棋子直径后)
