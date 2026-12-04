@@ -1,0 +1,35 @@
+# A — 视觉模块配置(config/vision.yaml)
+# 所有字段均可省略,省略时使用 vision/config.py 中的默认值。
+# 默认阈值基于设计图渲染样本标定,真实相机下需现场调参。
+
+camera:
+  index: 0
+  width: 1280
+  height: 720
+
+calibration:
+  file: "config/camera_intrinsics.yaml"   # 内参文件,由标定脚本生成,不入库
+  calibration_id: "raw"                    # 像素域标识,随 BoardGeometry 提供给 C
+  undistort: true                          # 有内参时自动去畸变
+
+board:
+  grid_size: [15, 15]
+  canonical_cell_px: 30.0
+  min_area_ratio: 0.05
+  threshold: "otsu"                        # otsu | fixed
+  fixed_threshold: 127
+  max_border_deviation_px: 3.0
+
+piece:
+  center_radius_cell: 0.42
+  min_sat_delta: 30.0
+  max_sat_piece: 80.0
+  black_max_v: 120.0
+  white_min_v: 120.0
+
+occlusion:
+  skin_ratio_threshold: 0.05
+
+stability:
+  min_consistent_frames: 3
+  max_frame_diff_mean: 8.0

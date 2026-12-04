@@ -7,3 +7,4 @@ __pycache__/
 .DS_Store
 config/robot.local.yaml
 artifacts/
+config/camera_intrinsics.yaml

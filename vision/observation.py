@@ -1,0 +1,162 @@
+"""棋局观测(A):把 取图 -> 去畸变 -> 棋盘定位 -> 棋子分类 串成
+统一接口 observe() -> Observation,并负责遮挡检测与多帧稳定性判断。
+
+可靠性语义(与分工规范一致):
+- board 为 None 表示本次没有可靠观测(定位失败/被遮挡/画面在动等);
+- stable 仅在 无遮挡 + 相机模式下连续 min_consistent_frames 帧棋盘一致
+  时为 True;静态图片模式下无遮挡且定位成功即为 True;
+- 是否接受某次落子由 B 决定,A 只负责判断图像是否可信。
+"""
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+from common.models import BoardGeometry, Observation
+
+from .board_detection import BoardGrid, BoardNotFoundError, build_grid, detect_board_corners
+from .camera_calibration import Undistorter, load_intrinsics
+from .piece_detection import classify_pieces
+
+# 肤色 HSV 范围(两段,覆盖黄种人肤色)。
+# V 上限压到 210:本棋盘木色 HSV≈(20,135,244) 与肤色极像,
+# 只靠颜色无法区分,靠"木色很亮"排除;光线暗时可能误报,
+# 相机模式另有帧间运动检测兜底(见 docs/vision.md 已知局限)。
+_SKIN_RANGES = [((0, 40, 70), (25, 255, 210)), ((160, 40, 70), (180, 255, 210))]
+
+
+class VisionSystem:
+    """视觉识别系统。observe() 为对 B 的唯一主接口。"""
+
+    def __init__(self, config: dict, camera=None, undistorter=None):
+        self.cfg = config
+        self.camera = camera
+        self._camera_mode = camera is not None
+
+        self._undistorter = undistorter
+        if undistorter is None:
+            calib_file = config["calibration"]["file"]
+            intrinsics = load_intrinsics(calib_file)
+            if intrinsics is not None and config["calibration"]["undistort"]:
+                self._undistorter = Undistorter(intrinsics)
+
+        self._frame_id = 0
+        self._last_board = None       # 相机模式时间滤波用
+        self._consistent = 0
+        self._prev_gray = None
+
+    def reset(self) -> None:
+        """清空时间滤波状态(换局/清盘后调用)。"""
+        self._last_board = None
+        self._consistent = 0
+        self._prev_gray = None
+
+    def observe(self, frame=None) -> Observation:
+        """采集一帧并输出观测。frame 为 None 时从相机取图。"""
+        frame_id = self._frame_id
+        self._frame_id += 1
+
+        # ---- 1. 取图与去畸变 ----
+        if frame is None:
+            if self.camera is None:
+                return Observation(None, None, False, frame_id, "no frame source")
+            ok, frame = self.camera.read()
+            if not ok or frame is None:
+                return Observation(None, None, False, frame_id, "camera disconnected")
+        if self._undistorter is not None:
+            frame = self._undistorter.apply(frame)
+
+        # ---- 2. 运动检测(相机模式:画面在动说明手/臂未离开) ----
+        motion = False
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self._camera_mode and self._prev_gray is not None:
+            diff = cv2.absdiff(gray, self._prev_gray)
+            motion = float(diff.mean()) > float(self.cfg["stability"]["max_frame_diff_mean"])
+        self._prev_gray = gray
+
+        # ---- 3. 棋盘定位 ----
+        try:
+            corners, quality = detect_board_corners(frame, self.cfg)
+        except BoardNotFoundError as e:
+            return Observation(None, None, False, frame_id, f"board not found: {e}")
+
+        max_dev = float(self.cfg["board"]["max_border_deviation_px"])
+        if quality > max_dev:
+            return Observation(
+                None, None, False, frame_id,
+                f"board detection quality low ({quality:.1f}px > {max_dev:.1f}px)",
+            )
+
+        # ---- 4. 遮挡检测(棋盘区内的肤色占比) ----
+        occluded = self._occlusion_ratio(frame, corners) > float(
+            self.cfg["occlusion"]["skin_ratio_threshold"]
+        )
+        if occluded:
+            return Observation(None, None, False, frame_id, "hand occlusion detected")
+
+        # ---- 5. 网格与棋子分类 ----
+        grid: BoardGrid = build_grid(frame, corners, self.cfg)
+        grid.quality = quality
+        result = classify_pieces(grid.canonical, self.cfg)
+        board = result.board.tolist()
+
+        # ---- 6. 时间稳定性 ----
+        stable = True
+        reason = "ok"
+        if self._camera_mode:
+            if board == self._last_board:
+                self._consistent += 1
+            else:
+                self._consistent = 1
+                self._last_board = board
+            if motion:
+                stable, reason = False, "unstable (motion)"
+            elif self._consistent < int(self.cfg["stability"]["min_consistent_frames"]):
+                stable, reason = False, "unstable (board changing)"
+        elif motion:
+            stable, reason = False, "unstable (motion)"
+
+        geometry = BoardGeometry(
+            grid_pixels=grid.grid_pixels.tolist(),
+            calibration_id=self._calibration_id(),
+        )
+        return Observation(board=board, geometry=geometry,
+                           stable=stable, frame_id=frame_id, reason=reason)
+
+    def _calibration_id(self) -> str:
+        base = str(self.cfg["calibration"]["calibration_id"])
+        if self._undistorter is not None:
+            return f"undistorted:{base}"
+        return base
+
+    def _occlusion_ratio(self, frame: np.ndarray, corners: np.ndarray) -> float:
+        """棋盘四边形区域内肤色像素占比。
+
+        先做形态学开运算:网格线/棋子边缘的抗锯齿渐变(木色↔黑色
+        的中间色)会落入肤色区间,但都是 1~3px 的细条,开运算可滤除;
+        真实手部是大色块,能保留下来。
+        """
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        skin = np.zeros(hsv.shape[:2], np.uint8)
+        for (lo, hi) in _SKIN_RANGES:
+            skin |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+        k = max(5, min(frame.shape[:2]) // 150)
+        k = k if k % 2 == 1 else k + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, kernel)
+        mask = np.zeros(hsv.shape[:2], np.uint8)
+        cv2.fillConvexPoly(mask, np.round(corners).astype(np.int32), 255)
+        area = float(np.count_nonzero(mask))
+        if area == 0:
+            return 0.0
+        return float(np.count_nonzero(skin & mask)) / area
+
+
+def observe_image(image_path, config=None) -> Observation:
+    """便捷入口:对单张静态图片做一次观测。"""
+    from .config import load_vision_config
+    cfg = config if config is not None else load_vision_config()
+    img = cv2.imread(str(image_path))
+    if img is None:
+        raise FileNotFoundError(f"无法读取图片: {image_path}")
+    return VisionSystem(cfg).observe(img)
