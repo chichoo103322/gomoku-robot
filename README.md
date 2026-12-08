@@ -1,6 +1,6 @@
 # 五子棋机器人
 
-使用固定相机和 JAKA Zu 7 的人机五子棋项目。当前入口演示一次模拟落子。
+使用固定相机和 JAKA Zu 7 的人机五子棋项目。当前支持视觉样图识别、无硬件对弈和模拟落子。
 
 ## 本地运行
 
@@ -17,10 +17,13 @@ python -m pip install -r requirements.txt
 ```sh
 source .venv/bin/activate
 python -m pytest -q
+python -m ui.graphical                 # 鼠标点棋盘，和 B 的博弈引擎对弈
 python main.py                        # 对弈主程序（真人 vs 机器人，Mock 硬件）
 python main.py demo 7 7               # C 模块：单点标定与模拟取放演示
 python main.py demo 2 5 --outcome timeout
 ```
+
+图形试玩需要 Python 自带的 Tkinter 和桌面环境。打开后执黑先手，可点击交叉点或用方向键和回车落子。
 
 中心点演示（`python main.py demo 7 7`）应输出 `(440.00, 247.00, 50.00) mm`。可用 `--outcome failed` 或 `--outcome timeout` 模拟失败，程序返回退出码 1。超时后模拟机器人进入 `UNKNOWN`，拒绝后续取放请求。
 
