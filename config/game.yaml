@@ -1,0 +1,15 @@
+# B：对弈主控与算法配置
+engine:
+  time_limit: 3.0        # 每次决策时间上限（秒）
+  max_depth: 8           # 迭代加深最大深度
+
+controller:
+  observation_timeout: 5.0   # 等待稳定观测的期限（秒）
+  retry_interval: 0.1        # 观测重试间隔（秒）
+
+game:
+  human_color: "black"   # 真人执黑还是执白：black / white
+  board_size: 15
+
+ui:
+  show_coordinates: true
