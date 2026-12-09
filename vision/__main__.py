@@ -63,7 +63,8 @@ def run_camera(cfg, args) -> int:
                 print("相机断开")
                 break
             obs = system.observe(frame)
-            state = (obs.stable, obs.reason)
+            # 状态按类别比较(忽略 px 数值等细节),避免同类信息刷屏
+            state = (obs.stable, obs.reason.split(":")[0])
             if state != last_state:
                 print(f"[frame {obs.frame_id}] stable={obs.stable} reason={obs.reason!r}")
                 last_state = state
@@ -71,8 +72,13 @@ def run_camera(cfg, args) -> int:
                 print("棋局更新:")
                 print(format_board(obs.board))
                 last_board = obs.board
-            if obs.geometry is not None and obs.board is not None:
-                cv2.imshow("gomoku-vision", _annotate_frame(frame, obs))
+            # 预览窗口始终显示实时画面;识别到棋盘时叠加交点与棋子标注
+            vis = (_annotate_frame(frame, obs)
+                   if obs.geometry is not None and obs.board is not None
+                   else frame)
+            cv2.putText(vis, f"stable={obs.stable} {obs.reason}"[:80],
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 255), 2)
+            cv2.imshow("gomoku-vision", vis)
             key = cv2.waitKey(1)
             if key in (ord("q"), 27):
                 break
