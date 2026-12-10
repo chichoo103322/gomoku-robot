@@ -28,10 +28,18 @@ _SKIN_RANGES = [((0, 40, 70), (25, 255, 210)), ((160, 40, 70), (180, 255, 210))]
 class VisionSystem:
     """视觉识别系统。observe() 为对 B 的唯一主接口。"""
 
-    def __init__(self, config: dict, camera=None, undistorter=None):
+    def __init__(self, config: dict, camera=None, undistorter=None,
+                 fixed_corners=None):
         self.cfg = config
         self.camera = camera
         self._camera_mode = camera is not None
+        # 手动示教四角(TL,TR,BR,BL,图像坐标),作为自动定位的兜底:
+        # 自动检测质量好时优先用检测结果(相机小移动时网格能跟随),
+        # 检测失败/质量差时退回固定四角。用于自动检测失败的场景
+        # 快速验证,或现场固定支架上的人工初始化。相机移动过大时
+        # 固定四角会失准,需重新示教。
+        self._fixed_corners = (None if fixed_corners is None
+                               else np.asarray(fixed_corners, np.float32).reshape(4, 2))
 
         self._undistorter = undistorter
         if undistorter is None:
@@ -93,11 +101,22 @@ class VisionSystem:
         self._prev_gray = gray
 
         # ---- 3. 棋盘定位 ----
-        try:
-            corners, quality = detect_board_corners(frame, self.cfg)
-        except BoardNotFoundError as e:
-            self._invalidate()
-            return Observation(None, None, False, frame_id, f"board not found: {e}")
+        # 示教四角是兜底而非强制:自动检测质量好时优先用检测结果
+        # (相机小幅度移动时网格能跟随棋盘),检测失败或质量差时
+        # 退回固定四角。相机移动过大时固定四角会失准,需重新示教。
+        if self._fixed_corners is None:
+            try:
+                corners, quality = detect_board_corners(frame, self.cfg)
+            except BoardNotFoundError as e:
+                self._invalidate()
+                return Observation(None, None, False, frame_id, f"board not found: {e}")
+        else:
+            try:
+                corners, quality = detect_board_corners(frame, self.cfg)
+            except BoardNotFoundError:
+                corners, quality = self._fixed_corners, 0.0
+            if quality > float(self.cfg["board"]["max_border_deviation_px"]):
+                corners, quality = self._fixed_corners, 0.0  # 检测不可信,退回示教四角
 
         max_dev = float(self.cfg["board"]["max_border_deviation_px"])
         if quality > max_dev:
