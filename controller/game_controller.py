@@ -123,6 +123,13 @@ class GameController:
                 raise VisionError(f"{purpose}：期限内未获得稳定观测（{obs.reason or '观测不稳定'}）")
             self._sleep_retry()
 
+    def _ensure_robot_ready(self):
+        """每次下发取放请求前确认电控就绪；未就绪则抛 RobotNotReadyError。"""
+        status = _status_value(self.robot.get_status())
+        if status != "READY":
+            raise RobotNotReadyError(f"电控未就绪（{status}），不下发取放请求")
+        return status
+
     def _accept_move(self, obs, move, label):
         """把已确认的落子写入逻辑棋局、历史与最近一手，并清除待确认状态。"""
         self.board = [row[:] for row in obs.board]
@@ -134,9 +141,7 @@ class GameController:
 
     # ---- 生命周期 ----
     def initialize(self):
-        status = _status_value(self.robot.get_status())
-        if status in ("NOT_READY", "ERROR", "FAULT", "DISCONNECTED", "UNKNOWN"):
-            raise RobotNotReadyError(f"机器人未就绪: {status}")
+        self._ensure_robot_ready()
 
         obs = self._observe_stable("开局", self._deadline())
         if any(cell != EMPTY for row in obs.board for cell in row):
@@ -194,6 +199,7 @@ class GameController:
             raise IllegalMoveError(f"引擎返回非法落子: {move}")
 
         self.sm.set(State.EXECUTE)
+        self._ensure_robot_ready()  # 下发前确认电控就绪
         self.pending_move = move
         self.pending_player = self.robot_color
         result = self.robot.place(move)

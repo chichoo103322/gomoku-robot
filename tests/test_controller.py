@@ -9,6 +9,7 @@ from controller.exception_handler import (
     IllegalMoveError,
     InconsistentBoardError,
     RobotError,
+    RobotNotReadyError,
     RobotTimeoutError,
     VisionError,
 )
@@ -275,3 +276,37 @@ def test_resume_human_move_multiple_changes_stays_paused():
         ctrl._resume()
     assert ctrl.history == []
     assert ctrl.turn == ctrl.human_color
+
+
+def test_robot_does_not_place_when_status_unknown():
+    # 组长复现：上一手超时后，相机已看到棋子但电控仍 UNKNOWN，
+    # 主控下一轮必须在 place 前确认电控就绪，不能再次下发。
+    vision = MockVision()
+    robot = MockRobot(vision, color=WHITE, mode="TIMEOUT")
+    engine = Engine(time_limit=0.1, max_depth=2)
+    cfg = GameConfig(human_color=BLACK)
+    ctrl = GameController(vision, robot, engine, cfg)
+    ctrl.initialize()
+    ctrl.turn = ctrl.robot_color
+
+    # 第一次 place 超时，电控进入 UNKNOWN
+    with pytest.raises(RobotTimeoutError):
+        ctrl.robot_turn()
+    pending = ctrl.pending_move
+    # 相机确认棋子已落下：恢复确认该手并换手给真人
+    vision.board = apply_move(vision.board, pending, robot.color)
+    ctrl._resume()
+    assert ctrl.turn == ctrl.human_color
+
+    # 真人落子后再轮到机器人
+    vision.simulate_human_move(Move(7, 8), BLACK)
+    ctrl.apply_human_move(Move(7, 8))
+    ctrl.turn = ctrl.robot_color  # 模拟 run() 的换手
+
+    # 电控仍 UNKNOWN：应在 place 前拒绝，且不调用 place
+    place_called = []
+    orig_place = robot.place
+    robot.place = lambda m: place_called.append(m) or orig_place(m)
+    with pytest.raises(RobotNotReadyError):
+        ctrl.robot_turn()
+    assert place_called == []
