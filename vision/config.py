@@ -47,14 +47,19 @@ DEFAULTS: dict[str, Any] = {
         "white_min_v": 120.0,
     },
     "occlusion": {
-        # 棋盘区内肤色像素占比上限,超过判定手部遮挡
+        # 棋盘区内"疑似手部"像素占比上限,超过判定手部遮挡
         "skin_ratio_threshold": 0.05,
+        # 与棋盘本色(四边形内颜色中位数)的 BGR 距离小于该值的像素
+        # 不算手:木色棋盘在暗光下会落入肤色区间,必须排除
+        "board_color_tolerance": 40.0,
+        # 疑似手部色块的最小面积(占全图比例),散点噪声不算
+        "min_blob_area_ratio": 0.005,
     },
     "stability": {
         # 相机模式下连续一致帧数达到该值才 stable
         "min_consistent_frames": 3,
         # 帧间平均灰度差上限,超过判定画面在动(运动/手未离开)
-        "max_frame_diff_mean": 8.0,
+        "max_frame_diff_mean": 12.0,
     },
 }
 

@@ -90,6 +90,23 @@ def test_reset_clears_temporal_state(cfg, load_fixture, fake_camera):
     assert not obs.stable, "reset 后时间滤波应重新计数"
 
 
+def test_fixed_corners_teaching_mode(cfg, load_fixture):
+    """手动示教模式:给定四角后跳过自动定位,仍输出正确棋局。"""
+    import json
+    from pathlib import Path
+
+    img, _ = load_fixture("midgame_board")
+    with open(Path(__file__).resolve().parents[1]
+              / "tests/fixtures/vision/midgame_board.json", encoding="utf-8") as f:
+        gt = json.load(f)
+    corners = np.asarray(gt["corners_px"], np.float32)  # TL,TR,BR,BL
+    system = VisionSystem(cfg, fixed_corners=corners)
+    obs = system.observe(img)
+    assert obs.stable and obs.reason == "ok"
+    assert obs.board == gt["board"]
+    assert obs.geometry is not None
+
+
 class _SequenceSource:
     """按序列返回帧;None 表示该次 read 失败(模拟断线)。"""
 
@@ -137,13 +154,18 @@ def test_camera_mode_interrupt_resets_counter(cfg, load_fixture, gap_kind):
 def test_camera_mode_motion_resets_counter(cfg, load_fixture):
     """画面在动时计数清零;运动有"进入+退出"两帧过渡,恢复后重数。
 
-    运动帧用平移 100px 的棋盘图(帧差均值稳定超过阈值;两副棋盘图
-    之间的帧差只有 ~8,与阈值 8.0 贴边,不适合做运动触发源)。
+    运动帧用平移 150px 的棋盘图;帧差经高斯模糊后约 11,故本测试
+    显式把阈值降到 10 来触发(默认阈值 12 是为真实相机自动曝光
+    闪烁留的余量,不能用贴边帧差做默认阈值测试)。
     """
+    import copy
+
     empty, _ = load_fixture("empty_board")
-    shifted = np.roll(empty, 100, axis=1)
+    shifted = np.roll(empty, 150, axis=1)
     seq = [empty.copy()] * 2 + [shifted] + [empty.copy()] * 4
-    system = VisionSystem(cfg, camera=_SequenceSource(seq))
+    cfg2 = copy.deepcopy(cfg)
+    cfg2["stability"]["max_frame_diff_mean"] = 10.0
+    system = VisionSystem(cfg2, camera=_SequenceSource(seq))
     flags = [system.observe().stable for _ in seq]
     # 帧3(平移帧到达)与帧4(回归)都检测到运动并清零;
     # 帧5-7 静止且棋局一致,第 7 帧才 stable

@@ -29,7 +29,9 @@ piece:
 
 occlusion:
   skin_ratio_threshold: 0.05
+  board_color_tolerance: 40.0
+  min_blob_area_ratio: 0.005
 
 stability:
   min_consistent_frames: 3
-  max_frame_diff_mean: 8.0
+  max_frame_diff_mean: 12.0

@@ -95,8 +95,11 @@ class VisionSystem:
         # ---- 2. 运动检测(相机模式:画面在动说明手/臂未离开) ----
         motion = False
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # 先模糊再差分:抑制传感器噪声与自动曝光轻微闪烁(实测曝光
+        # 闪烁可造成 5~10 灰度级的帧差,阈值按 12 配置)
         if self._camera_mode and self._prev_gray is not None:
-            diff = cv2.absdiff(gray, self._prev_gray)
+            diff = cv2.absdiff(cv2.GaussianBlur(gray, (5, 5), 0),
+                               cv2.GaussianBlur(self._prev_gray, (5, 5), 0))
             motion = float(diff.mean()) > float(self.cfg["stability"]["max_frame_diff_mean"])
         self._prev_gray = gray
 
@@ -172,26 +175,41 @@ class VisionSystem:
         return base
 
     def _occlusion_ratio(self, frame: np.ndarray, corners: np.ndarray) -> float:
-        """棋盘四边形区域内肤色像素占比。
+        """棋盘四边形区域内"疑似手部"像素占比。
 
-        先做形态学开运算:网格线/棋子边缘的抗锯齿渐变(木色↔黑色
-        的中间色)会落入肤色区间,但都是 1~3px 的细条,开运算可滤除;
-        真实手部是大色块,能保留下来。
+        木色棋盘在暗光下 HSV 会落入肤色区间(实测 V 降到 209 时整盘
+        49% 被误判为手),纯颜色检测不可靠,这里做三层过滤:
+        1. 基础肤色掩膜;
+        2. 剔除与棋盘本色接近的像素:棋盘本色取四边形内颜色中位数
+           (随光照自适应),距其 BGR 距离小于阈值的不算手;
+        3. 形态学开运算滤细条 + 只统计面积足够的紧凑色块(手是
+           大块,残留噪点是散点)。
         """
+        h, w = frame.shape[:2]
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        skin = np.zeros(hsv.shape[:2], np.uint8)
+        skin = np.zeros((h, w), np.uint8)
         for (lo, hi) in _SKIN_RANGES:
             skin |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
-        k = max(5, min(frame.shape[:2]) // 150)
+        poly = np.zeros((h, w), np.uint8)
+        cv2.fillConvexPoly(poly, np.round(corners).astype(np.int32), 255)
+        inside = frame[poly > 0]
+        if len(inside) < 100:
+            return 0.0
+        # 棋盘本色(自适应)排除
+        board_bgr = np.median(inside.astype(np.float64), axis=0)
+        color_dist = np.linalg.norm(frame.astype(np.float64) - board_bgr, axis=2)
+        skin[color_dist < float(self.cfg["occlusion"]["board_color_tolerance"])] = 0
+        # 开运算滤细条
+        k = max(5, min(h, w) // 150)
         k = k if k % 2 == 1 else k + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, kernel)
-        mask = np.zeros(hsv.shape[:2], np.uint8)
-        cv2.fillConvexPoly(mask, np.round(corners).astype(np.int32), 255)
-        area = float(np.count_nonzero(mask))
-        if area == 0:
-            return 0.0
-        return float(np.count_nonzero(skin & mask)) / area
+        # 只统计足够大的紧凑色块
+        n_labels, _, stats, _ = cv2.connectedComponentsWithStats(skin, 8)
+        min_blob = float(self.cfg["occlusion"]["min_blob_area_ratio"]) * h * w
+        large_area = float(sum(a for a in stats[1:, cv2.CC_STAT_AREA] if a >= min_blob))
+        area = float(np.count_nonzero(poly))
+        return large_area / max(area, 1e-6)
 
 
 def observe_image(image_path, config=None) -> Observation:
