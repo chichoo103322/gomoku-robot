@@ -1,11 +1,11 @@
 # A — 视觉模块配置(config/vision.yaml)
 # 所有字段均可省略,省略时使用 vision/config.py 中的默认值。
-# 默认阈值基于设计图渲染样本标定,真实相机下需现场调参。
+# 棋盘通过网格验证，棋子按交点附近底色比较。
 
 camera:
-  index: 0
-  width: 1280
-  height: 720
+  index: 1                                # 可用 --camera-index 临时覆盖
+  width: 640
+  height: 480
 
 calibration:
   file: "config/camera_intrinsics.yaml"   # 内参文件,由标定脚本生成,不入库

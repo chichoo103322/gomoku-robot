@@ -70,6 +70,12 @@ class VisionSystem:
         if clear_reference:
             self._prev_gray = None
 
+    def prepare_frame(self, frame: np.ndarray) -> np.ndarray:
+        """返回 BoardGeometry 所用像素域中的画面，供预览与示教使用。"""
+        if self._undistorter is not None:
+            return self._undistorter.apply(frame)
+        return frame
+
     def observe(self, frame=None) -> Observation:
         """采集一帧并输出观测。frame 为 None 时从相机取图。
 
@@ -89,43 +95,32 @@ class VisionSystem:
             if not ok or frame is None:
                 self._invalidate(clear_reference=True)  # 断线:计数+运动参考图
                 return Observation(None, None, False, frame_id, "camera disconnected")
-        if self._undistorter is not None:
-            frame = self._undistorter.apply(frame)
+        frame = self.prepare_frame(frame)
 
         # ---- 2. 运动检测(相机模式:画面在动说明手/臂未离开) ----
         motion = False
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         # 先模糊再差分:抑制传感器噪声与自动曝光轻微闪烁(实测曝光
         # 闪烁可造成 5~10 灰度级的帧差,阈值按 12 配置)
-        if self._camera_mode and self._prev_gray is not None:
+        if (self._camera_mode and self._prev_gray is not None
+                and self._prev_gray.shape == gray.shape):
             diff = cv2.absdiff(cv2.GaussianBlur(gray, (5, 5), 0),
                                cv2.GaussianBlur(self._prev_gray, (5, 5), 0))
             motion = float(diff.mean()) > float(self.cfg["stability"]["max_frame_diff_mean"])
         self._prev_gray = gray
 
         # ---- 3. 棋盘定位 ----
-        # 示教四角是兜底而非强制:自动检测质量好时优先用检测结果
-        # (相机小幅度移动时网格能跟随棋盘),检测失败或质量差时
-        # 退回固定四角。相机移动过大时固定四角会失准,需重新示教。
-        if self._fixed_corners is None:
-            try:
-                corners, quality = detect_board_corners(frame, self.cfg)
-            except BoardNotFoundError as e:
-                self._invalidate()
-                return Observation(None, None, False, frame_id, f"board not found: {e}")
-        else:
-            try:
-                corners, quality = detect_board_corners(frame, self.cfg)
-            except BoardNotFoundError:
-                corners, quality = self._fixed_corners, 0.0
-            if quality > float(self.cfg["board"]["max_border_deviation_px"]):
-                corners, quality = self._fixed_corners, 0.0  # 检测不可信,退回示教四角
-
-        # 质量阈值随图像分辨率缩放:同样相对精度的边框,在大图上
-        # 的绝对偏差(px)更大(实测 2556px 图质量 4.5px 约等于
-        # 1237px 基准图的 2.2px)。配置值为 1200px 基准。
         max_dev = float(self.cfg["board"]["max_border_deviation_px"]) \
             * max(1.0, min(frame.shape[:2]) / 1200.0)
+        try:
+            corners, quality = detect_board_corners(frame, self.cfg)
+        except BoardNotFoundError as e:
+            if self._fixed_corners is None:
+                self._invalidate()
+                return Observation(None, None, False, frame_id, f"board not found: {e}")
+            corners, quality = self._fixed_corners, 0.0
+        if self._fixed_corners is not None and quality > max_dev:
+            corners, quality = self._fixed_corners, 0.0
         if quality > max_dev:
             self._invalidate()
             return Observation(
@@ -202,7 +197,7 @@ class VisionSystem:
         # 棋盘本色(自适应)排除
         board_bgr = np.median(inside.astype(np.float64), axis=0)
         color_dist = np.linalg.norm(frame.astype(np.float64) - board_bgr, axis=2)
-        skin[color_dist < float(self.cfg["occlusion"]["board_color_tolerance"])] = 0
+        skin[(poly == 0) | (color_dist < float(self.cfg["occlusion"]["board_color_tolerance"]))] = 0
         # 开运算滤细条
         k = max(5, min(h, w) // 150)
         k = k if k % 2 == 1 else k + 1
