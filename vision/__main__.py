@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -139,6 +140,77 @@ def run_camera_click(cfg, args) -> int:
     return code
 
 
+def run_image_click(cfg, image_path: str) -> int:
+    """在静态图片上点选棋盘四角,输出识别结果与标注图。
+
+    用于自动检测失败的照片排查:点选顺序不限,点满显示预期网格
+    预览,Enter 确认后按示教四角跑完整识别并保存标注图。
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        print(f"无法读取图片: {image_path}", file=sys.stderr)
+        return 2
+    scale = min(1.0, 1280.0 / img.shape[1], 960.0 / img.shape[0])
+    disp = cv2.resize(img, None, fx=scale, fy=scale) if scale < 1.0 else img
+
+    clicks: list[tuple[float, float]] = []
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(clicks) < 4:
+            clicks.append((float(x), float(y)))
+
+    cv2.namedWindow("gomoku-click")
+    cv2.setMouseCallback("gomoku-click", on_mouse)
+    print("点选棋盘最外圈线的四个交点(顺序不限),Enter 确认, r 重来, q 退出")
+    while True:
+        vis = disp.copy()
+        for i, (x, y) in enumerate(clicks):
+            cv2.circle(vis, (int(x), int(y)), 6, (0, 0, 255), -1)
+            cv2.putText(vis, str(i + 1), (int(x) + 8, int(y)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        if len(clicks) == 4:
+            sorted_c = _order_corners(np.array(clicks, np.float32))
+            cv2.polylines(vis, [np.round(sorted_c).astype(np.int32)], True,
+                          (0, 255, 0), 2)
+            try:
+                grid = build_grid(disp, sorted_c, cfg).grid_pixels
+                for r in range(0, 15, 3):
+                    for c in range(0, 15, 3):
+                        u, v = grid[r, c]
+                        cv2.circle(vis, (int(round(u)), int(round(v))), 2,
+                                   (255, 0, 255), -1)
+            except Exception:
+                pass
+        hint = (f"已点 {len(clicks)}/4,紫点对得上棋盘再 Enter,否则 r 重来"
+                if clicks else "点选棋盘最外圈线的四个交点(顺序不限)")
+        cv2.putText(vis, hint[:64], (10, 25), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (0, 200, 255), 2)
+        cv2.imshow("gomoku-click", vis)
+        key = cv2.waitKey(30) & 0xFF
+        if key == 13:
+            if len(clicks) == 4:
+                break
+            print("还需要点满 4 个角点")
+        elif key == ord("r"):
+            clicks.clear()
+        elif key in (ord("q"), 27):
+            cv2.destroyAllWindows()
+            return 0
+    cv2.destroyAllWindows()
+    corners = _order_corners(np.array(clicks, np.float32)) / scale
+
+    obs = VisionSystem(cfg, fixed_corners=corners).observe(img)
+    print(f"frame_id={obs.frame_id} stable={obs.stable} reason={obs.reason!r}")
+    if obs.board is None:
+        print("本次无可靠观测")
+        return 1
+    print(format_board(obs.board))
+    out = str(Path(image_path).with_name(
+        Path(image_path).stem + "_annotated.png"))
+    annotate(img, obs.geometry, obs.board, out)
+    return 0
+
+
 def _live_loop(cam, system: VisionSystem, cfg, label: str = "") -> int:
     """相机模式主循环:状态提示 + 标注预览 + s 快照 + t 重新示教。
 
@@ -259,9 +331,13 @@ def main(argv=None) -> int:
     ap.add_argument("--camera", action="store_true", help="实时相机模式")
     ap.add_argument("--click", action="store_true",
                     help="手动示教模式:点选棋盘四角后运行识别")
+    ap.add_argument("--click-image", default=None,
+                    help="在静态图片上点选棋盘四角并输出识别结果")
     args = ap.parse_args(argv)
 
     cfg = load_vision_config(args.config)
+    if args.click_image:
+        return run_image_click(cfg, args.click_image)
     if args.click:
         return run_camera_click(cfg, args)
     if args.camera:

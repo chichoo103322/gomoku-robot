@@ -27,8 +27,14 @@ class PieceResult:
     bg_value: float          # 背景亮度估计,调试用
 
 
-def classify_pieces(canonical: np.ndarray, cfg: dict) -> PieceResult:
-    """对透视矫正后的棋盘图做棋子分类。canonical 为 BGR 图。"""
+def classify_pieces(canonical: np.ndarray, cfg: dict,
+                    fill_mask: np.ndarray | None = None) -> PieceResult:
+    """对透视矫正后的棋盘图做棋子分类。canonical 为 BGR 图。
+
+    fill_mask: canonical 中棋盘外的透视填充区(bool 数组,由
+    build_grid 计算)。棋盘边缘的交叉点采样圆盘有一半落在填充区
+    (纯黑),若不排除会被误判成棋子(实测整列白棋误报)。
+    """
     p = cfg["piece"]
     n_rows, n_cols = (int(v) for v in cfg["board"]["grid_size"])
     cell = float(cfg["board"]["canonical_cell_px"])
@@ -43,6 +49,12 @@ def classify_pieces(canonical: np.ndarray, cfg: dict) -> PieceResult:
     pad = half + 1                              # 填充量,保证边缘交点采样不越界
     v_pad = np.pad(v_ch, pad, mode="edge")
     s_pad = np.pad(s_ch, pad, mode="edge")
+    # canonical 内有效区(边缘交点的采样盘越出 canonical 的部分
+    # 是边缘复制的边框黑线,会让 V≈122 误判白棋,必须排除)
+    valid_pad = np.pad(np.ones(canonical.shape[:2], dtype=bool), pad,
+                       constant_values=False)
+    fill_pad = None if fill_mask is None else np.pad(fill_mask, pad,
+                                                     constant_values=False)
 
     board = np.zeros((n_rows, n_cols), dtype=np.int8)
     confidence = np.zeros((n_rows, n_cols), dtype=np.float32)
@@ -55,8 +67,17 @@ def classify_pieces(canonical: np.ndarray, cfg: dict) -> PieceResult:
         for c in range(n_cols):
             cy = int(round(r * cell)) + pad
             cx = int(round(c * cell)) + pad
-            s_mean = float(s_pad[cy - half:cy + half + 1, cx - half:cx + half + 1][mask].mean())
-            v_mean = float(v_pad[cy - half:cy + half + 1, cx - half:cx + half + 1][mask].mean())
+            sel = mask & valid_pad[cy - half:cy + half + 1,
+                                   cx - half:cx + half + 1]
+            if fill_pad is not None:
+                sel &= ~fill_pad[cy - half:cy + half + 1,
+                                 cx - half:cx + half + 1]
+            if sel.sum() < 0.1 * mask.sum():  # 有效采样不足(极端边缘)
+                board[r, c] = EMPTY
+                confidence[r, c] = 0.0
+                continue
+            s_mean = float(s_pad[cy - half:cy + half + 1, cx - half:cx + half + 1][sel].mean())
+            v_mean = float(v_pad[cy - half:cy + half + 1, cx - half:cx + half + 1][sel].mean())
 
             sat_delta = bg_s - s_mean
             is_piece = sat_delta > p["min_sat_delta"] and s_mean < p["max_sat_piece"]

@@ -36,6 +36,7 @@ class BoardGrid:
     canonical: np.ndarray    # 透视矫正后的棋盘 BGR 图
     cell_px: float           # canonical 单格像素
     quality: float           # 边框拟合平均偏差(px),越小越好
+    fill_mask: np.ndarray    # canonical 中棋盘外的透视填充区(bool)
 
 
 def _make_binary(gray: np.ndarray, cfg: dict) -> np.ndarray:
@@ -367,6 +368,9 @@ def build_grid(image: np.ndarray, corners: np.ndarray, cfg: dict) -> BoardGrid:
     # warpPerspective 的 M 是 目标 -> 源 方向,这里要用 图像 -> canonical
     warp_m = cv2.getPerspectiveTransform(corners, dst)
     canonical = cv2.warpPerspective(image, warp_m, (w, h))
+    # 填充掩膜:canonical 中映射不到原始图像的像素(warp 的黑边)
+    fill_mask = (cv2.warpPerspective(
+        np.full(image.shape[:2], 255, np.uint8), warp_m, (w, h)) == 0)
 
     # canonical 交叉点 -> 原始图像
     rows, cols = np.indices((n_rows, n_cols))
@@ -383,6 +387,7 @@ def build_grid(image: np.ndarray, corners: np.ndarray, cfg: dict) -> BoardGrid:
         canonical=canonical,
         cell_px=cell,
         quality=0.0,  # 由 detect_board_corners 的返回值填充
+        fill_mask=fill_mask,
     )
 
 

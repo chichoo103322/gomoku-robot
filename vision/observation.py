@@ -121,7 +121,11 @@ class VisionSystem:
             if quality > float(self.cfg["board"]["max_border_deviation_px"]):
                 corners, quality = self._fixed_corners, 0.0  # 检测不可信,退回示教四角
 
-        max_dev = float(self.cfg["board"]["max_border_deviation_px"])
+        # 质量阈值随图像分辨率缩放:同样相对精度的边框,在大图上
+        # 的绝对偏差(px)更大(实测 2556px 图质量 4.5px 约等于
+        # 1237px 基准图的 2.2px)。配置值为 1200px 基准。
+        max_dev = float(self.cfg["board"]["max_border_deviation_px"]) \
+            * max(1.0, min(frame.shape[:2]) / 1200.0)
         if quality > max_dev:
             self._invalidate()
             return Observation(
@@ -140,7 +144,7 @@ class VisionSystem:
         # ---- 5. 网格与棋子分类 ----
         grid: BoardGrid = build_grid(frame, corners, self.cfg)
         grid.quality = quality
-        result = classify_pieces(grid.canonical, self.cfg)
+        result = classify_pieces(grid.canonical, self.cfg, grid.fill_mask)
         board = result.board.tolist()
 
         # ---- 6. 时间稳定性 ----
