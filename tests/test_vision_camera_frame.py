@@ -35,3 +35,17 @@ def test_camera_empty_board_and_corner_stones(cfg):
     observed = VisionSystem(cfg).observe(frame)
     assert observed.stable, observed.reason
     np.testing.assert_array_equal(observed.board, expected)
+
+
+def test_lab_frame_detects_main_board(cfg):
+    image = cv2.imread(str(Path(__file__).parent / "fixtures/vision/board_camera_frame.png"))
+    assert image is not None
+    observation = VisionSystem(cfg).observe(image)
+    assert observation.stable, observation.reason
+    board = np.array(observation.board)
+    assert np.argwhere(board == 1).tolist() == [
+        [0, 2], [4, 6], [6, 5], [7, 5], [7, 7], [11, 3], [11, 6],
+    ]
+    assert np.argwhere(board == -1).tolist() == [[0, 0], [5, 3], [14, 14]]
+    corners = np.array(observation.geometry.grid_pixels)[[0, 0, 14, 14], [0, 14, 14, 0]]
+    np.testing.assert_allclose(corners, [[246, 48], [502, 56], [538, 284], [205, 267]], atol=3)

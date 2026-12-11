@@ -53,10 +53,17 @@ def detect_board_corners(image: np.ndarray, cfg: dict) -> tuple[np.ndarray, floa
         _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
+    # 木色棋盘边缘外的供棋纸、接缝和阴影不参与网格线定位。
+    contours, _ = cv2.findContours(wood, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    paper = np.zeros_like(wood)
+    largest = [c for c in contours if cv2.contourArea(c) >= min_area]
+    cv2.drawContours(paper, largest, -1, 255, cv2.FILLED)
+    paper = cv2.erode(paper, np.ones((3, 3), np.uint8))
+
     best = None
     for mask in (wood, dark):
         for seed in _candidate_quads(mask, min_area):
-            fit = _fit_grid(gray, seed, n_rows, n_cols)
+            fit = _fit_grid(gray, seed, n_rows, n_cols, paper if mask is wood else None)
             if fit is None:
                 continue
             corners, quality = fit
@@ -87,7 +94,7 @@ def _candidate_quads(mask: np.ndarray, min_area: float):
                 break
 
 
-def _fit_grid(gray: np.ndarray, seed: np.ndarray, n_rows: int, n_cols: int):
+def _fit_grid(gray: np.ndarray, seed: np.ndarray, n_rows: int, n_cols: int, paper=None):
     margin = _FIT_MARGIN
     width = (n_cols - 1) * _FIT_CELL
     height = (n_rows - 1) * _FIT_CELL
@@ -98,8 +105,11 @@ def _fit_grid(gray: np.ndarray, seed: np.ndarray, n_rows: int, n_cols: int):
         borderMode=cv2.BORDER_REPLICATE,
     ).astype(np.float32)
 
-    vertical = _axis_lines(rectified, n_cols, height)
-    horizontal = _axis_lines(rectified.T, n_rows, width)
+    mask = None if paper is None else cv2.warpPerspective(
+        paper, warp, rectified.shape[1::-1], flags=cv2.INTER_NEAREST,
+    )
+    vertical = _axis_lines(rectified, n_cols, height, mask)
+    horizontal = _axis_lines(rectified.T, n_rows, width, None if mask is None else mask.T)
     if not vertical or not horizontal:
         return None
 
@@ -131,7 +141,7 @@ def _fit_grid(gray: np.ndarray, seed: np.ndarray, n_rows: int, n_cols: int):
     return corners, quality
 
 
-def _axis_lines(image: np.ndarray, count: int, other_span: int) -> dict:
+def _axis_lines(image: np.ndarray, count: int, other_span: int, paper=None) -> dict:
     """在初步矫正图上找一组网格线，按网格序号返回直线斜率和截距。"""
     # 只有中心比两侧都暗才算线。阴影阶跃和棋子轮廓主要只有一侧变暗。
     offset = 4
@@ -140,12 +150,26 @@ def _axis_lines(image: np.ndarray, count: int, other_span: int) -> dict:
         np.minimum(image[:, :-2 * offset], image[:, 2 * offset:]) -
         image[:, offset:-offset], 0, 35,
     )
+    if paper is not None:
+        response[paper == 0] = 0
     along = _FIT_MARGIN + np.linspace(0.11, 0.89, 19) * other_span
     strips = np.stack([
         response[int(y) - 5:int(y) + 6].mean(axis=0) for y in along
     ])
-    profile = np.sort(strips, axis=0)[2:-2].mean(axis=0)
-    profile = cv2.dilate(profile[None], np.ones((1, 7), np.uint8))[0]
+    # 候选纸框不总是和网格线平行。先对每个截距分别寻找支撑最强的
+    # 小倾角，避免顶行倾斜时被忽略，最后把纸边当成第 15 条线。
+    middle = np.floor(along) - np.floor(along).mean()
+    slopes = np.linspace(-.13, .13, 19)
+    offsets = np.rint(slopes[:, None] * middle).astype(int)
+    columns = np.arange(image.shape[1])
+    sample = np.clip(columns[None, None, :] + offsets[:, :, None],
+                     0, len(columns) - 1)
+    wide = cv2.dilate(strips, np.ones((1, 5), np.uint8))
+    aligned = wide[np.arange(len(along))[None, :, None], sample]
+    by_slope = np.sort(aligned, axis=1)[:, 2:-2, :].mean(axis=1)
+    best_slopes = by_slope.argmax(axis=0)
+    profile = by_slope.max(axis=0)
+    profile = cv2.dilate(profile[None], np.ones((1, 5), np.uint8))[0]
 
     # 纸边到印刷线的距离不等，联合搜索首线和末线。
     end = _FIT_MARGIN + (count - 1) * _FIT_CELL
@@ -161,14 +185,19 @@ def _axis_lines(image: np.ndarray, count: int, other_span: int) -> dict:
 
     lines = {}
     for number, center in enumerate(indices[first, last]):
-        radius = 8
-        window = strips[:, center - radius:center + radius + 1]
+        local = np.arange(center - 3, center + 4)
+        center = local[by_slope[:, local].max(axis=0).argmax()]
+        radius = 6
+        strip_centers = center + offsets[best_slopes[center]]
+        sample_x = np.clip(strip_centers[:, None] + np.arange(-radius, radius + 1),
+                           0, image.shape[1] - 1)
+        window = strips[np.arange(len(along))[:, None], sample_x]
         peaks = window.argmax(axis=1)
         strength = window[np.arange(len(along)), peaks]
         good = (strength >= 2.0) & (peaks > 0) & (peaks < 2 * radius)
         if good.sum() < 7 or np.ptp(along[good]) < other_span * 0.38:
             continue
-        x = peaks[good] + center - radius
+        x = sample_x[np.arange(len(along)), peaks][good]
         y = np.floor(along[good])
         vx, vy, x0, y0 = cv2.fitLine(
             np.float32(np.column_stack((x, y))), cv2.DIST_HUBER, 0, 0.01, 0.01,
