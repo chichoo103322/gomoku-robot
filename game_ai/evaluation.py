@@ -36,9 +36,13 @@ def _score_run(length: int, open_ends: int) -> int:
 
 
 def _score_jump(combined: int, open_ends: int) -> int:
-    """跳连子打分。combined 为单空位两侧连子总数，落于该空位后成 combined+1 连。"""
+    """跳连子打分。combined 为单空位两侧连子总数，落于该空位后成 combined+1 连。
+
+    跳四（如 XX_XX、X_XXX）只有一个补点、可被堵，属于冲四而非成五；
+    跳三（如 XX_X、X_XX）补点后可成活四。
+    """
     if combined >= 4:
-        return FIVE
+        return FOUR
     if combined == 3:
         return LIVE_THREE if open_ends == 2 else THREE if open_ends == 1 else 0
     if combined == 2:

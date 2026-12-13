@@ -101,9 +101,15 @@ def test_evaluate_symmetric_opponents():
 
 
 def test_evaluate_detects_jump_four():
-    # X X _ X X：跳冲四，评估应识别为极高分（落空位成五）
+    # X X _ X X：跳冲四，评估应识别为高分但非必胜
     b = make_board(black=[(7, 3), (7, 4), (7, 6), (7, 7)])
     assert evaluate(b, BLACK) >= 100_000
+
+
+def test_evaluate_jump_four_is_rush_not_win():
+    # 跳冲四（可被堵）不应被当成成五/活四的必胜量级
+    b = make_board(black=[(7, 3), (7, 4), (7, 6), (7, 7)])
+    assert evaluate(b, BLACK) < 1_000_000
 
 
 def test_evaluate_detects_jump_three():
@@ -134,6 +140,13 @@ def test_choose_move_finds_jump_four_win():
     mv = choose_move(b, BLACK)
     assert mv == Move(7, 5)
     assert winner(apply_move(b, mv, BLACK)) == BLACK
+
+
+def test_choose_move_blocks_open_three():
+    # 白活三 _XXX_，黑应堵住一端，避免白做冲四
+    b = make_board(white=[(7, 5), (7, 6), (7, 7)])
+    mv = choose_move(b, BLACK, time_limit=1.0, max_depth=8)
+    assert mv in (Move(7, 4), Move(7, 8))
 
 
 def test_choose_move_empty_board_center():

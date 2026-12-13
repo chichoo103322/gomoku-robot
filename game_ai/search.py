@@ -44,28 +44,29 @@ def _find_immediate(board, player):
 
 
 def _order_key(board, mv: Move, player: int) -> int:
-    """候选落点的快速评分：连子越长、跳连子越多，越值得先试；略偏好中心。"""
+    """候选落点的快速评分：己方连子越长、跳连子越多、且能挡对手威胁的越先试。"""
     s = 0
     for dr, dc in _DIRS:
-        cnt = 1  # 含落子本身
-        jump = 0
-        for sign in (1, -1):
-            rr, cc = mv.row + dr * sign, mv.col + dc * sign
-            k = 0
-            while in_bounds(rr, cc) and board[rr][cc] == player:
-                k += 1
-                rr += dr * sign
-                cc += dc * sign
-            cnt += k
-            # 紧邻连子后若隔一个空位还有连子，计入跳连子
-            if in_bounds(rr, cc) and board[rr][cc] == EMPTY:
-                rr2, cc2 = rr + dr * sign, cc + dc * sign
-                while in_bounds(rr2, cc2) and board[rr2][cc2] == player:
-                    jump += 1
-                    rr2 += dr * sign
-                    cc2 += dc * sign
-        s += cnt * 100 + jump * 40
-    s -= abs(mv.row - 7) + abs(mv.col - 7)
+        for p, w in ((player, 5), (-player, 4)):
+            cnt = 1  # 含落子本身
+            jump = 0
+            for sign in (1, -1):
+                rr, cc = mv.row + dr * sign, mv.col + dc * sign
+                k = 0
+                while in_bounds(rr, cc) and board[rr][cc] == p:
+                    k += 1
+                    rr += dr * sign
+                    cc += dc * sign
+                cnt += k
+                # 紧邻连子后若隔一个空位还有连子，计入跳连子
+                if in_bounds(rr, cc) and board[rr][cc] == EMPTY:
+                    rr2, cc2 = rr + dr * sign, cc + dc * sign
+                    while in_bounds(rr2, cc2) and board[rr2][cc2] == p:
+                        jump += 1
+                        rr2 += dr * sign
+                        cc2 += dc * sign
+            s += (cnt + jump) * w
+    s -= (abs(mv.row - 7) + abs(mv.col - 7)) // 2
     return s
 
 
